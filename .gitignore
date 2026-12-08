@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.DS_Store
+.claude/settings.local.json
+# output folders from runs
+wikirefs/
+wr_test/
+exports/
+*.7z
+*.7z.part
+*.jsonl.gz
+index.sqlite
