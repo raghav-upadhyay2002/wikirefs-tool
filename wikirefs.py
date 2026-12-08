@@ -531,8 +531,9 @@ def install_7zip_hint():
 def stream_7z(path, feed):
     exe = find_7zip()
     if exe:
+        # buffered 1 MB reads: unbuffered pipe reads on Windows return only 32 KB at a time (6x slower)
         proc = subprocess.Popen([exe, "x", "-so", path], stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, bufsize=0)
+                                stderr=subprocess.DEVNULL, bufsize=1 << 20)
         while True:
             chunk = proc.stdout.read(1 << 20)
             if not chunk:
