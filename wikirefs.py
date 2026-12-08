@@ -10,10 +10,11 @@ Commands
   export   write one or more articles to CSV (one row per reference per version)
   check    compare a sample of articles with the reference lists Wikipedia displays
 
-Quick start (see README.md)
+Quick start (see README.md; on Windows type `py` instead of `python3`)
   python3 wikirefs.py run --out ~/wikirefs --limit-files 2      # small trial
   python3 wikirefs.py export "Allah" --out ~/wikirefs
-  python3 wikirefs.py run --out ~/wikirefs --workers 6           # everything
+  python3 wikirefs.py run --out ~/wikirefs --workers 6 --batch 50   # next 50 files, then stop
+  python3 wikirefs.py run --out ~/wikirefs --workers 6           # everything that is left
 
 How it works
   * Source: Wikimedia's pages-meta-history .7z dump files (every version of every
@@ -28,9 +29,11 @@ How it works
   * Output: one gzip'd JSON-lines file per dump file (parts/), plus index.sqlite
     so any article can be exported in seconds.
 
-Requirements: Python 3.9+, `pip3 install requests mwparserfromhell`.
-Recommended:  `brew install sevenzip` (provides the fast `7zz` decompressor);
-              without it the slower pure-Python `py7zr` package is used.
+Requirements: Python 3.9+, `pip3 install requests mwparserfromhell`
+              (Windows: `py -m pip install requests mwparserfromhell`).
+Recommended:  7-Zip, the fast decompressor. Mac: `brew install sevenzip`; Windows: the
+              installer from https://www.7-zip.org. Without it the much slower
+              pure-Python `py7zr` package is used.
 """
 import argparse
 import concurrent.futures as cf
@@ -46,6 +49,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -278,13 +282,14 @@ class Article:
         ids = set(cits)
         if self.prev is not None and ids == set(self.prev):
             return False
-        for tid in ids:
+        order = sorted(ids)  # fixed order, so the same input always gives the same lineage numbers
+        for tid in order:
             if tid not in self.texts:
                 self._new_text(tid, cits[tid])
         prev = self.prev or {}
         cur, used = {}, set()
         fresh = []
-        for tid in ids:
+        for tid in order:
             lin = self.lineage_of.get(tid)
             if lin is not None and lin not in used:
                 cur[tid] = lin; used.add(lin)
@@ -503,10 +508,24 @@ def find_7zip():
         p = shutil.which(exe)
         if p:
             return p
-    for p in ("/opt/homebrew/bin/7zz", "/usr/local/bin/7zz"):
+    places = ["/opt/homebrew/bin/7zz", "/usr/local/bin/7zz"]
+    if os.name == "nt":  # the Windows installer does not add 7-Zip to PATH
+        for base in (os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"),
+                     os.environ.get("ProgramFiles(x86)"), r"C:\Program Files", r"C:\Program Files (x86)"):
+            if base:
+                places.append(os.path.join(base, "7-Zip", "7z.exe"))
+    for p in places:
         if os.path.exists(p):
             return p
     return None
+
+
+def install_7zip_hint():
+    if sys.platform == "win32":
+        return "install 7-Zip from https://www.7-zip.org (the 64-bit Windows installer)"
+    if sys.platform == "darwin":
+        return "brew install sevenzip"
+    return "install 7-Zip (package 7zip or p7zip-full)"
 
 
 def stream_7z(path, feed):
@@ -546,7 +565,7 @@ def process_part(path, out_dir, start_ts, include_redirects=False):
     tmp = final + ".tmp"
     pages = []
     t0 = time.time()
-    with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=6) as out:
+    with gzip.open(tmp, "wt", encoding="utf-8", newline="\n", compresslevel=6) as out:
         def sink(rec):
             out.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             last = rec["versions"][-1]
@@ -609,6 +628,9 @@ def md5sum(path):
     return h.hexdigest()
 
 
+STOP = threading.Event()  # set on Ctrl+C so running downloads end quickly
+
+
 def download(item, dl_dir, base, retries=8):
     dest = os.path.join(dl_dir, item["name"])
     if os.path.exists(dest) and os.path.getsize(dest) == item["size"]:
@@ -633,6 +655,8 @@ def download(item, dl_dir, base, retries=8):
                     mode = "ab" if (have and r.status_code == 206) else "wb"
                     with open(part, mode) as f:
                         for chunk in r.iter_content(1 << 20):
+                            if STOP.is_set():
+                                raise RuntimeError("stopped")
                             f.write(chunk)
             if os.path.getsize(part) == item["size"]:
                 if item.get("md5") and md5sum(part) != item["md5"]:
@@ -641,20 +665,66 @@ def download(item, dl_dir, base, retries=8):
                 os.replace(part, dest)
                 return dest
         except Exception as e:
+            if STOP.is_set():
+                raise RuntimeError("stopped")
             print(f"  download {item['name']}: {e}; retry in {wait}s", flush=True)
-            time.sleep(wait); wait = min(wait * 2, 600)
+            STOP.wait(wait); wait = min(wait * 2, 600)
     raise RuntimeError(f"could not download {item['name']}")
 
 
 # ===================================================================== run
 def keep_awake():
+    """Stop the computer from sleeping while this process runs (ends by itself when it exits)."""
     if sys.platform == "darwin" and shutil.which("caffeinate"):
         subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+    elif sys.platform == "win32":
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        try:
+            import ctypes
+            ok = ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        except Exception:
+            ok = 0
+        if not ok:
+            print("Note: could not stop Windows from sleeping. Set sleep to 'Never' in the power settings.")
 
 
 def fmt_h(sec):
     sec = int(sec)
     return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+
+def fmt_long(sec):
+    return fmt_h(sec) + (f" (about {sec / 86400:.1f} days)" if sec >= 86400 else "")
+
+
+def set_meta(con, **kv):
+    con.executemany("INSERT OR REPLACE INTO meta VALUES(?, ?)", [(k, str(v)) for k, v in kv.items()])
+
+
+def command_line(args):
+    """How to type a command for this tool on this computer."""
+    def q(x):
+        return f'"{x}"' if (not x or re.search(r"""[\s"'&;|<>()$`]""", x)) else x
+    exe = "py" if sys.platform == "win32" else "python3"
+    return " ".join([exe, q(sys.argv[0])] + [q(x) for x in args])
+
+
+def progress_report(con):
+    """Lines describing overall progress and the time-left estimate (used by run and status)."""
+    meta = dict(con.execute("SELECT k, v FROM meta"))
+    n, size = con.execute("SELECT COUNT(*), COALESCE(SUM(size),0) FROM parts").fetchone()
+    tot_files = int(meta.get("total_files", 0) or 0)
+    tot_bytes = int(meta.get("total_bytes", 0) or 0)
+    wall = float(meta.get("wall_seconds", 0) or 0)
+    done_bytes = int(meta.get("bytes_processed", 0) or 0)
+    lines = [f"files done: {n}" + (f" of {tot_files} ({size / tot_bytes:.1%} of the data)" if tot_bytes else "")]
+    if wall:
+        lines.append(f"batches run: {meta.get('batch', 0)}, wall-clock time across all of them: {fmt_h(wall)}")
+    if wall and done_bytes and tot_bytes:
+        left = max(0, tot_bytes - size)
+        if left:
+            lines.append(f"at this speed the rest of the dump needs about {fmt_long(wall / done_bytes * left)}")
+    return lines
 
 
 def cmd_run(a):
@@ -671,7 +741,11 @@ def cmd_run(a):
     done = {r[0] for r in con.execute("SELECT name FROM parts")}
     keep_awake()
     if not find_7zip():
-        print("Note: 7-Zip (7zz) not found, using the slower py7zr. Install with: brew install sevenzip")
+        try:
+            import py7zr  # noqa: F401
+        except ImportError:
+            raise SystemExit(f"7-Zip not found. To fix: {install_7zip_hint()}")
+        print(f"Note: 7-Zip not found, using the much slower py7zr. To fix: {install_7zip_hint()}")
 
     if a.files:  # local files, no download
         items = [{"name": os.path.basename(p), "path": os.path.abspath(p), "size": os.path.getsize(p)}
@@ -687,10 +761,24 @@ def cmd_run(a):
         else:
             items = sorted(items, key=lambda i: -i["size"])  # big files first, small ones fill the tail
     todo = [i for i in items if i["name"].replace(".7z", "") not in done]
-    print(f"{len(items) - len(todo)} of {len(items)} files already done; {len(todo)} to go. "
-          f"Workers: {a.workers}, parallel downloads: {0 if a.files else a.downloads}. Output: {out}", flush=True)
+    n_left = len(todo)
+    if a.batch:
+        todo = todo[:max(1, a.batch)]
+    print(f"{len(items) - n_left} of {len(items)} files already done; {n_left} to go"
+          + (f", {len(todo)} in this batch" if a.batch else "") +
+          f". Workers: {a.workers}, parallel downloads: {0 if a.files else a.downloads}. Output: {out}", flush=True)
     if not todo:
         return
+    # every run is one batch; its state lives in the meta table and is saved after each file
+    meta = dict(con.execute("SELECT k, v FROM meta"))
+    batch_no = int(meta.get("batch", 0) or 0) + 1
+    wall0 = float(meta.get("wall_seconds", 0) or 0)
+    bytes0 = int(meta.get("bytes_processed", 0) or 0)
+    batch_files = []
+    set_meta(con, batch=batch_no, batch_files="[]",
+             batch_started=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    con.commit()
+    print(f"Batch {batch_no}.", flush=True)
     t_start = time.time()
     bytes_done = 0
     bytes_total = sum(i["size"] for i in todo)
@@ -701,6 +789,7 @@ def cmd_run(a):
     ready = []  # downloaded, waiting for a worker
     limit_ahead = a.workers + a.downloads  # files on disk not yet processed
     failed = []
+    stopped = False
     try:
         while queue or dls or procs or ready:
             while queue and len(dls) < a.downloads and len(dls) + len(ready) + len(procs) < limit_ahead:
@@ -714,7 +803,8 @@ def cmd_run(a):
                 procs[pr_pool.submit(process_part, path, out, start_ts, a.include_redirects)] = (it, path)
             if not dls and not procs:
                 continue
-            fin, _ = cf.wait(list(dls) + list(procs), return_when=cf.FIRST_COMPLETED)
+            # wake up every 2 s so Ctrl+C is noticed at once (Windows does not interrupt the wait)
+            fin, _ = cf.wait(list(dls) + list(procs), timeout=2, return_when=cf.FIRST_COMPLETED)
             for f in fin:
                 if f in dls:
                     it = dls.pop(f)
@@ -729,10 +819,13 @@ def cmd_run(a):
                     except Exception as e:
                         print(f"FAILED processing {it['name']}: {e}", flush=True); failed.append(it["name"])
                         continue
-                    save_part(con, name, it["size"], st, pages)
+                    bytes_done += it["size"]
+                    batch_files.append(name)
+                    set_meta(con, batch_files=json.dumps(batch_files), bytes_processed=bytes0 + bytes_done,
+                             wall_seconds=round(wall0 + time.time() - t_start, 1))
+                    save_part(con, name, it["size"], st, pages)  # commits the meta values too
                     if "path" not in it and not a.keep_downloads:
                         os.remove(path)
-                    bytes_done += it["size"]
                     el = time.time() - t_start
                     eta = el / bytes_done * (bytes_total - bytes_done) if bytes_done else 0
                     n_done = con.execute("SELECT COUNT(*) FROM parts").fetchone()[0]
@@ -740,15 +833,35 @@ def cmd_run(a):
                           f"{st['kept_versions']} versions kept of {st['revisions_since_start']} since start, "
                           f"{st['seconds']:.0f}s | elapsed {fmt_h(el)}, est. left {fmt_h(eta)}", flush=True)
     except KeyboardInterrupt:
+        stopped = True
+        STOP.set()
         print("\nStopping. Finished files are saved; run the same command again to continue.")
         pr_pool.shutdown(wait=False, cancel_futures=True)
         dl_pool.shutdown(wait=False, cancel_futures=True)
+    finally:
+        set_meta(con, wall_seconds=round(wall0 + time.time() - t_start, 1))
+        con.commit()
+    if stopped:
         raise SystemExit(1)
     pr_pool.shutdown(); dl_pool.shutdown()
+    print(f"\nBatch {batch_no} finished: {len(batch_files)} file(s) in {fmt_h(time.time() - t_start)}.")
     if failed:
-        print(f"{len(failed)} file(s) failed: {', '.join(failed)}. Run the same command again to retry them.")
+        print(f"{len(failed)} file(s) failed: {', '.join(failed)}. They will be retried by the next run.")
+    for ln in progress_report(con):
+        print(ln)
+    done = {r[0] for r in con.execute("SELECT name FROM parts")}
+    remaining = sum(1 for i in items if i["name"].replace(".7z", "") not in done)
+    if a.batch and remaining > 0 and a.batch < 10:
+        print("(Small batches start and end with idle workers, so this estimate is on the high side.)")
+    print("Next:")
+    if batch_files:
+        print("  check this batch:  " + command_line(["check", "--out", a.out, "--last-batch", "--sample", "10"]))
+    if remaining > 0:
+        print(f"  {'next batch:' if a.batch else 'run again:'}        " + command_line(sys.argv[1:])
+              + f"   ({remaining} file(s) left)")
     else:
-        print("All files done.")
+        print(f"  All {len(items)} files of this run are done. Export articles with: "
+              + command_line(["export", "Albert Einstein", "--out", a.out]))
 
 
 def cmd_status(a):
@@ -758,10 +871,13 @@ def cmd_status(a):
     n, secs, arts, vers, size = con.execute(
         "SELECT COUNT(*), COALESCE(SUM(seconds),0), COALESCE(SUM(articles),0), COALESCE(SUM(versions),0), "
         "COALESCE(SUM(size),0) FROM parts").fetchone()
-    tot = int(meta.get("total_files", 0) or 0)
     tb = int(meta.get("total_bytes", 0) or 0)
     print(f"dump {meta.get('dump', '?')}, start {meta.get('start', '?')}")
-    print(f"files done: {n}" + (f" of {tot} ({size / tb:.1%} of the data)" if tb else ""))
+    for ln in progress_report(con):
+        print(ln)
+    if meta.get("batch"):
+        print(f"latest batch: {meta['batch']}, started {meta.get('batch_started', '?')}, "
+              f"files finished in it: {len(json.loads(meta.get('batch_files') or '[]'))}")
     print(f"articles with references: {arts:,}   kept versions: {vers:,}")
     if n and tb:
         print(f"processing time so far: {fmt_h(secs)} of single-core time")
@@ -833,7 +949,7 @@ def cmd_export(a):
     con = db(out)
     titles = list(a.titles)
     if a.titles_file:
-        titles += [ln.strip() for ln in open(a.titles_file, encoding="utf-8") if ln.strip()]
+        titles += [ln.strip() for ln in open(a.titles_file, encoding="utf-8-sig") if ln.strip()]
     dest = os.path.expanduser(a.dest) if a.dest else os.path.join(out, "exports")
     os.makedirs(dest, exist_ok=True)
     for t in titles:
@@ -873,6 +989,13 @@ def cmd_check(a):
     rows = con.execute("SELECT page_id, title, part FROM pages WHERE refs_now > 0").fetchall()
     if not rows:
         raise SystemExit("nothing processed yet")
+    if a.last_batch:
+        meta = dict(con.execute("SELECT k, v FROM meta"))
+        names = set(json.loads(meta.get("batch_files") or "[]"))
+        rows = [r for r in rows if r[2] in names]
+        if not rows:
+            raise SystemExit("the latest batch has no finished files with references yet")
+        print(f"Checking articles from batch {meta.get('batch')} ({len(names)} file(s)).")
     random.seed(a.seed)
     sample = random.sample(rows, min(a.sample, len(rows)))
     s = http()
@@ -951,6 +1074,9 @@ def main():
     r.add_argument("--downloads", type=int, default=2, help="parallel downloads (default 2)")
     r.add_argument("--mirror", help="mirror base URL that serves /enwiki/<date>/... (default dumps.wikimedia.org)")
     r.add_argument("--limit-files", type=int, help="only the N smallest files (for a trial run)")
+    r.add_argument("--batch", type=int, metavar="N",
+                   help="process the next N unfinished files (biggest first), then stop; "
+                        "run the same command again for the next N")
     r.add_argument("--files", nargs="+", help="process these local .7z files instead of downloading")
     r.add_argument("--keep-downloads", action="store_true", help="do not delete .7z files after processing")
     r.add_argument("--include-redirects", action="store_true")
@@ -973,8 +1099,14 @@ def main():
     c.add_argument("--out", required=True)
     c.add_argument("--sample", type=int, default=20)
     c.add_argument("--seed", type=int, default=1)
+    c.add_argument("--last-batch", action="store_true", help="only sample articles from the latest batch")
     c.set_defaults(fn=cmd_check)
 
+    for stream in (sys.stdout, sys.stderr):  # never crash on a title the console cannot show
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     a = ap.parse_args()
     a.fn(a)
 
