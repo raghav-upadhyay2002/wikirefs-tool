@@ -57,7 +57,7 @@ caused by closing the lid, so the settings above still matter.
 
 **Disk space:** keep about **50 GB free** on the drive of the output folder. Downloads
 are deleted as soon as each file is processed (at most about 6 GB of them are on disk at
-once); the finished output for all of Wikipedia should be roughly 20–40 GB. Back it up
+once); the finished output for all of Wikipedia is about 21 GB (measured). Back it up
 when the run is finished.
 
 ---
@@ -82,64 +82,77 @@ reference lists Wikipedia displays (expect about 95–99% overall; a sample of
 
 ---
 
-## 3. The full run (about 15–24 hours on a 10–12 core Mac)
+## 3. The full run (about 15–24 hours on a 10–12 core Mac; about 28 hours measured on a Windows laptop)
 
-Run it in **batches**: each command processes the next N unfinished files, biggest first,
-then stops and tells you how long the rest will take. Run the same command again for the
-next N. The first batch holds the biggest files, so it is the best speed test.
+The run works in **batches**. Each command does the next batch of files (biggest first),
+then stops and tells you how long the rest will take.
+
+**Step 1. Start with a batch of 50 files.** It is also the best speed test.
 
 ```bash
 python3 wikirefs.py run --out ~/wikirefs --workers 6 --downloads 2 --batch 50
-python3 wikirefs.py check --out ~/wikirefs --last-batch --sample 10
-python3 wikirefs.py run --out ~/wikirefs --workers 6 --downloads 2 --batch 50   # next 50
 ```
 
-Without `--batch` it runs until every file is done. At the end of every run it prints
-something like:
+**Step 2. Read the summary** it prints at the end:
 
 ```
 Batch 1 finished: 50 file(s) in 3h05m.
 files done: 50 of 989 (14.2% of the data)
-batches run: 1, wall-clock time across all of them: 3h05m
 at this speed the rest of the dump needs about 18h40m
 Next:
   check this batch:  python3 wikirefs.py check --out ~/wikirefs --last-batch --sample 10
   next batch:        python3 wikirefs.py run --out ~/wikirefs --workers 6 --downloads 2 --batch 50   (939 file(s) left)
 ```
 
-The estimate is the real (wall-clock) time per byte so far, across all batches, times the
-bytes still to do. Every batch starts and ends with some workers idle, so with very small
-batches (under about 10 files) it is on the high side. `status` shows the same estimate.
+The time left is a guess from the speed so far. Very small batches (under about 10 files)
+make it look too high. `status` shows it again at any time.
 
-- **Always use the same `--out` folder**; that is where all batches add up. Never delete
-  `index.sqlite` or `parts/` in it, and do not run two copies on the same folder at once.
-- **Stopping and resuming:** press `Ctrl+C` at any time. Run the same command again
-  later and it continues from where it stopped; finished files are never redone, and a
-  half-downloaded file continues where it stopped. (A run that was stopped counts as a
-  batch; the next run is a new batch.)
-- After each batch, run `check --last-batch --sample 10`: it samples only articles from the
-  files of that batch. Small articles that use many template-made citations (e.g.
-  `{{cite DNB}}`) or long notes can score low individually; judge the overall figure,
-  and use a larger `--sample` (e.g. 40) if it looks low.
-- The Mac is kept awake while it runs (via `caffeinate`); on Windows the script asks
-  Windows not to sleep (see 1b for the lid and power settings). Keep it **plugged in**.
-- It prints one line per finished file with an estimate of the time left in this batch.
-- `--workers 6` = files processed at once. Each worker uses about 1.5 cores (Python
-  plus 7-Zip), so 6 suits a 10- or 12-core M2 Pro. Rule of thumb: physical cores ÷ 1.5
-  (Windows: Task Manager → Performance → CPU → "Cores"; a 16-core laptop can try 10).
-  More than that will not help.
-- `--downloads 2` = parallel downloads. Wikimedia asks for no more than 2–3.
-  If downloads are the bottleneck, use a mirror closer to you (list at
-  https://dumps.wikimedia.org/mirrors.html) with
+**Step 3. Check the batch.**
+
+```bash
+python3 wikirefs.py check --out ~/wikirefs --last-batch --sample 10
+```
+
+It compares the references found with the lists Wikipedia displays. Around 95% overall is
+normal. A sample of 10 is noisy, so use `--sample 40` if the figure looks low.
+
+**Step 4. Do the rest.** Run the Step 1 command again for each next batch, or do everything
+that is left in one go by using `--batch 10000`. It is finished when it prints
+"All N files of this run are done".
+
+**Step 5. Finish.** Run `status`, then `check --last-batch --sample 40`, then **back up the
+whole output folder** (about 21 GB).
+
+### If it stops
+
+Press `Ctrl+C`, or the laptop crashes or restarts: run the same command again. Finished
+files are never redone, and a half-downloaded file carries on where it stopped.
+
+### Rules
+
+- Always use the **same `--out` folder**. Never delete `index.sqlite` or `parts/` in it,
+  and never run two copies on the same folder at once.
+- Keep the laptop **plugged in**. The Mac is kept awake by `caffeinate`; on Windows the
+  script asks Windows not to sleep (see 1b for the lid and power settings).
+- Progress, from a second window: `python3 wikirefs.py status --out ~/wikirefs`
+
+### Settings
+
+- `--workers 6`: files processed at once. Use physical cores ÷ 1.5 (a 10–12 core Mac: 6;
+  a 16-core laptop: up to 10). More does not help; fewer (for example 4) is fine if the
+  laptop struggles. It only takes longer.
+- `--downloads 2`: downloads at once. Wikimedia asks for no more than 2–3. If downloads
+  are slow, use a nearer mirror (list: https://dumps.wikimedia.org/mirrors.html) with
   `--mirror https://<mirror-host>/<path-that-contains-enwiki>`.
-- Check progress from a second Terminal/PowerShell window: `python3 wikirefs.py status --out ~/wikirefs`
 
-**How long it takes** depends on two things:
-- **Processor.** The 15–24 hours are for a 10–12 core M2 Pro Mac. A laptop with fewer
-  cores (4–8) may need 1.5–3 times as long; one with as many or more fast cores, about the
-  same or a little less. The first batch's estimate tells you for your machine.
-- **Internet speed.** The run downloads **242 GB** in total. Downloads happen while other
-  files are processed, so they only slow the run down when the connection is slow:
+### How long it takes
+
+- **Measured:** on a Windows laptop with 10 workers the whole run took about 28 hours
+  (6.4 million articles with references, 21 GB of output). The 50 biggest files alone took
+  about 1.5 hours; the later files with long histories took longer than the first estimate.
+- **Processor:** a laptop with fewer cores (4–8) may need 1.5–3 times as long.
+- **Internet:** the run downloads **242 GB**. Downloads happen while other files are
+  processed, so they only slow the run when the connection is slow:
 
   | Internet speed | Download time alone |
   |---|---|
@@ -148,7 +161,7 @@ batches (under about 10 files) it is on the high side. `status` shows the same e
   | 20 Mbps | ~27 hours |
   | 10 Mbps | ~54 hours |
 
-  Also check that your internet plan has no monthly data cap below ~250 GB.
+  Make sure your plan has no data cap below ~250 GB.
 
 Wikimedia removes old dumps after a few months, so finish within a few weeks of starting
 (do not mix two dump dates in one output folder).
