@@ -888,8 +888,8 @@ def cmd_status(a):
 
 # =================================================================== export
 EXPORT_HEADER = ["article", "version_id", "date_utc", "editor", "edit_summary", "status",
-                 "citation_id", "citation_lineage", "previous_citation_id", "type", "title", "author",
-                 "website_publisher", "pub_date", "url", "doi_isbn"]
+                 "citation_id", "citation_lineage", "previous_citation_id", "type", "citation_template",
+                 "title", "author", "website_publisher", "pub_date", "url", "doi_isbn"]
 
 
 def find_page(con, title):
@@ -907,6 +907,32 @@ def load_record(out, part, page_id):
             if ln.startswith(prefix):
                 return json.loads(ln)
     return None
+
+
+# Notes editors put next to a source; they say nothing about what kind of source it is.
+NOT_A_SOURCE_TYPE = frozenset("""dead link,deadlink,webarchive,wayback,archive.today,archive today,bare url,
+bare url inline,bare url pdf,cbignore,subscription required,registration required,paywall,
+better source needed,citation needed,full citation needed,failed verification,page needed,
+verify source,clarify,when,who,cn,sps,unreliable source""".replace("\n", "").split(","))
+CITE_NAME = re.compile(r"(?i)(cite|citation)(?![a-z])")
+
+
+def declared_template(kind, raw, shown):
+    """The template the editor used for this source, exactly as typed (e.g. 'cite news').
+    The first 'cite ...' template if there is one, else the first template that is not just a note
+    (like 'dead link'); blank when there is none (plain-text reference)."""
+    if kind in ("sfn", "note"):
+        m = re.match(r"\{\{\s*([^|}]+?)\s*[|}]", raw)
+        return m.group(1) if m else ""
+    try:
+        names = [norm(str(tp.name)) for tp in mwparserfromhell.parse(raw).filter_templates(recursive=False)]
+    except Exception:
+        names = [norm(n) for n in re.findall(r"\{\{\s*([^|}{]+?)\s*[|}]", raw)]
+    names = [n for n in names if n.lower().replace("_", " ") not in NOT_A_SOURCE_TYPE]
+    for n in names:
+        if CITE_NAME.match(n):
+            return n
+    return names[0] if names else ""
 
 
 def export_rows(rec):
@@ -935,6 +961,7 @@ def export_rows(rec):
             yield meta + [st, tid, f'{rec["page_id"]}-{lin}', before,
                           {"ref": "ref", "sfn": "short citation (sfn)", "note": "explanatory note",
                            "template": "template citation"}[d["kind"]],
+                          declared_template(d["kind"], d["raw"], d["citation_template"]),
                           d["title"], d["author"], d["website_publisher"], d["pub_date"], d["url"],
                           d["doi"] or d["isbn"]]
         seen |= set(cur)

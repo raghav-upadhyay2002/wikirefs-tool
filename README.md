@@ -195,6 +195,7 @@ One row per reference per kept version.
 | citation_lineage | ID of the citation across its whole life in the article, stays the same when it is edited |
 | previous_citation_id | for `modified` rows: the citation text it replaced |
 | type | `ref`, `short citation (sfn)`, `explanatory note`, or `template citation` |
+| citation_template | the template the editor used, exactly as typed (e.g. `cite news`, `Cite web`, `cite journal`, `sfn`); blank for a plain-text reference. If a reference holds several templates, the first `cite ...` one; notes such as `dead link`, `webarchive` or `bare url` are ignored |
 | title, author, website_publisher, pub_date, url, doi_isbn | details of the cited source |
 
 **status**
