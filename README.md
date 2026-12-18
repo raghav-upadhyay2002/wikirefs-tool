@@ -231,6 +231,17 @@ It reports whether every version where references changed is in the CSV, whether
 each version's reference list is identical, and how each version compares with the
 reference list Wikipedia displays.
 
+**What we found when checking the finished run** (against the Wikipedia API):
+
+- Four example articles of different kinds (news, scientific journals, books and
+  magazines, agency reports) were checked version by version: every version where the
+  references changed was in the CSV, none were missing and none were extra.
+- 60 random articles from our output (about 600 versions): no version was lost. The
+  only differences were versions with zero references (they have no CSV rows) and a few
+  versions with unusual markup (for example a `<nowiki/>` tag or broken nested `<ref>`).
+- 100 random live articles: 90 were in our output, and the other 10 never had a
+  reference. None were missed.
+
 ---
 
 ## 5. Where things are
@@ -267,6 +278,16 @@ Not captured:
 - references inserted invisibly by other templates (infoboxes, climate tables,
   dictionary templates). In testing these were about 0.5% of displayed references.
 - references inside `<!-- comments -->` (they are not shown to readers).
+- plain bulleted lists of sources (for example under "Further reading") that are not
+  inside `<ref>` tags or a citation template.
+
+Other things to know:
+- A version where an article has zero references is stored but has no CSV rows.
+- The finished run has 6,409,912 articles with references, about 88% of the 7.28 million
+  English articles. The rest have no footnote-style references, or were created after
+  the dump.
+- The `editor` column shows IP addresses for editors who were not logged in. This is
+  public Wikipedia history, but keep it in mind before sharing CSVs.
 
 "Modified" matching: a citation is treated as the same, edited, when it keeps its
 URL or shares most of its words with one that disappeared in the same edit.
